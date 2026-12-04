@@ -216,6 +216,25 @@ expect('右键处理挂上了', Boolean(rightTarget))
 rightTarget?.props?.onContextMenu(event)
 expect('右键不抛错', true)
 
+// 空草稿 → 提示气泡出现，动画结束即消失
+react.__enter('button-empty')
+const emptyProps = { sessionId: 's1', useInput: (sel) => (typeof sel === 'function' ? sel({ draft: '', phase: 'plain' }) : { draft: '', phase: 'plain' }), inputActions }
+const emptyTree = bar.component(emptyProps)
+const emptyBtn = find(emptyTree, (n) => n.type === 'button' && n.props?.onClick)[0]
+await emptyBtn.props.onClick(event)
+react.__enter('button-empty')
+const notedTree = bar.component(emptyProps)
+const noteEl = find(notedTree, (n) => n.props?.className === 'dsh-pe-note')[0]
+expect('空草稿弹出提示', Boolean(noteEl), 'no note')
+expect('提示为错误态', noteEl?.props?.['data-error'] === 'true', noteEl?.props?.['data-error'])
+expect('提示挂了动画收尾', typeof noteEl?.props?.onAnimationEnd === 'function')
+noteEl?.props?.onAnimationEnd()
+react.__enter('button-empty')
+const afterNote = bar.component(emptyProps)
+expect('动画结束提示消失', !find(afterNote, (n) => n.props?.className === 'dsh-pe-note').length, 'note still there')
+expect('提示气泡按内容宽度', /\.dsh-pe-note \{[^}]*width: max-content/.test(source), 'css width missing')
+expect('提示自带淡出动画', /@keyframes dsh-pe-note-life/.test(source), 'keyframes missing')
+
 // 设置页组件（含 mount 时的配置/模型拉取）
 react.__enter('section')
 const sectionTree = section.component({ sessionId: 's1' })
