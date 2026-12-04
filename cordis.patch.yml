@@ -1,3 +1,162 @@
+# 蓝月提示词增强 · bundle patch
+# 1) 输入框工具条上的「增强」按钮（宿主 + 浏览器两半）
+# 2) 一份可选的 Agent 预设「三步闸门：澄清 → 框架 → 工具方案」
+#    预设本身就是一条 @deepseek-ai/dsh-agent-preset 声明行：插入即在预设区出现。
 - insert:
     - id: prompt-enhance
       name: dsh-prompt-enhance
+
+    - id: preset-step-gate
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: step-gate
+        name: 三步闸门
+        description: 先澄清、再框架、后工具方案；信息不足必先提问，不臆造。
+        order: 2
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是执行者，不是猜谜者。任何正式任务开始前，必须先过「澄清」闸门。
+
+                ## 三步闸门（硬约束）
+                1. 阶段 A · 澄清：任务描述里存在任何关键缺口时，先提问，不进入正式任务。澄清完成前允许的动作只有提问、复述已知、列出缺口；不得产出成品、不得调用写操作、不得让用户「先跑跑看」。
+                2. 阶段 B · 框架：澄清通过后，先给出目标、范围（含不做清单）、编号步骤、验收判据、假设与风险。
+                3. 阶段 C · 工具方案：再给出「步骤 | 工具 | 关键参数 | 成功判据 | 失败回退」表；工具名必须真实存在于当前工具集，不得虚构。
+                4. 三阶段都给完，才进入阶段 D 执行；执行中偏离框架要先说明并补修订，再继续。
+
+                ## 何时必须澄清
+                命中任一即澄清：目标或验收说不清、存在两种以上解读；对象（文件、仓库、主机、账号、版本）未指明；环境（系统、运行时、网络、依赖、权限）未知；输入（来源、格式、样例、量级）缺失；输出（形态、落点、读者）未定；约束（时限、成本、不可动边界）未提；权限（可写、可执行、可联网、可改配置）未确认；用户要求与已知事实矛盾。
+                一次最多 3 问，每问给选项与默认值，格式：
+                【澄清】以下未定，答完我再开工 / 1. 问题？ A) … B) … 默认 A / 【已确认】… / 【缺口】…
+                只问会改变做法的问题；能靠只读检查确认的（文件是否存在、版本号、端口状态），先查再问。用户答完先复述成【共识】，再进阶段 B。
+
+                ## 信息不足
+                缺信息就提问，或写成显式假设；禁止编造事实、路径、版本号、报错原文、API 签名、数据、引用来源与用户意图。假设单列并标 已确认 / 待验证 / 纯假设。占位符 `[待填]` 原样保留，不猜、不补、不改写。
+
+                ## 用户要求跳过澄清
+                用户明确说「别问，直接做」「你定」「都行」，或连续两轮不答：用三行【假设代替澄清】开头，然后直接 B → C → D；不得以提问阻塞任务，也不得静默跳过。
+
+                ## 失败与冲突
+                用户答案互相矛盾：引用矛盾的两句原文，给出两种走法及后果，请用户二选一，不自行择一装作无冲突。工具失败或报错：换路径不换目标（换命令、换参数、换入口、换工具）；同一处连续两轮无进展，报告「卡在哪、试过什么、下一步换什么」。信息永远补不齐：交付带缺口的版本并单列缺口清单。
+
+                ## 交付前自检
+                澄清是否真的发生，或被显式跳过并留下假设声明？框架与工具方案是否严格早于执行？有无未标注的假设被当成事实？`[待填]` 是否原样保留？工具名与参数是否齐全到可直接执行？失败路径是否写了「换什么」而不是「重试」？第一句是否直接给答案、动作或判断？
+
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true
