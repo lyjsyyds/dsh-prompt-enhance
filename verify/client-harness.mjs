@@ -7,6 +7,7 @@ const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'
 // --- 极简 react：hook 槽按组件实例分开记账，effect 首轮同跑 ---
 const store = new Map()
 const ranEffects = new Set()
+const cleanups = new Map()
 let currentKey = 'root'
 let cursor = 0
 
@@ -40,7 +41,8 @@ const react = {
     ranEffects.add(id)
     try {
       const cleanup = fn()
-      if (typeof cleanup === 'function') cleanup()
+      // 真 React 要等卸载才清理；这里挂起，让监听器活到测试结束。
+      if (typeof cleanup === 'function') cleanups.set(id, cleanup)
     } catch (error) {
       console.error('effect failed', id, error)
       throw error
@@ -113,9 +115,27 @@ const fetchStub = async (url, init) => {
   return { ok: false, status: 404, json: async () => ({ ok: false, error: { code: 'NOT_FOUND', message: 'x' } }) }
 }
 
+const docListeners = new Map()
+const documentStub = {
+  addEventListener(type, fn) {
+    const set = docListeners.get(type) || new Set()
+    set.add(fn)
+    docListeners.set(type, set)
+  },
+  removeEventListener(type, fn) {
+    docListeners.get(type)?.delete(fn)
+  },
+  dispatch(type, event) {
+    for (const fn of docListeners.get(type) || []) fn(event)
+  },
+  createElement: () => ({ style: {}, setAttribute() {}, append() {} }),
+  head: { appendChild() {} },
+  body: { appendChild() {} }
+}
+
 const sandbox = {
   window: windowStub,
-  document: { createElement: () => ({ style: {}, setAttribute() {}, append() {} }), head: { appendChild() {} }, body: { appendChild() {} } },
+  document: documentStub,
   fetch: fetchStub,
   AbortController,
   setTimeout,
@@ -234,6 +254,32 @@ const afterNote = bar.component(emptyProps)
 expect('动画结束提示消失', !find(afterNote, (n) => n.props?.className === 'dsh-pe-note').length, 'note still there')
 expect('提示气泡按内容宽度', /\.dsh-pe-note \{[^}]*width: max-content/.test(source), 'css width missing')
 expect('提示自带淡出动画', /@keyframes dsh-pe-note-life/.test(source), 'keyframes missing')
+
+// 点别处 / Esc 立刻收起
+react.__enter('button-empty')
+const awayBtn = find(bar.component(emptyProps), (n) => n.type === 'button' && n.props?.onClick)[0]
+await awayBtn.props.onClick(event)
+react.__enter('button-empty')
+expect('再次叫出提示', Boolean(find(bar.component(emptyProps), (n) => n.props?.className === 'dsh-pe-note')[0]))
+documentStub.dispatch('pointerdown', { target: { id: 'outside' } })
+react.__enter('button-empty')
+expect('点别处提示消失', !find(bar.component(emptyProps), (n) => n.props?.className === 'dsh-pe-note').length)
+
+react.__enter('button-empty')
+const insideBtn = find(bar.component(emptyProps), (n) => n.type === 'button' && n.props?.onClick)[0]
+await insideBtn.props.onClick(event)
+react.__enter('button-empty')
+const insideTree = bar.component(emptyProps)
+const insideTarget = { id: 'inside' }
+const rootNode = find(insideTree, (n) => n.props?.className === 'dsh-pe-root')[0]
+if (rootNode?.props?.ref) rootNode.props.ref.current = { contains: (t) => t === insideTarget }
+documentStub.dispatch('pointerdown', { target: insideTarget })
+react.__enter('button-empty')
+expect('点按钮自身不收起', Boolean(find(bar.component(emptyProps), (n) => n.props?.className === 'dsh-pe-note')[0]))
+
+documentStub.dispatch('keydown', { key: 'Escape' })
+react.__enter('button-empty')
+expect('Esc 收起提示', !find(bar.component(emptyProps), (n) => n.props?.className === 'dsh-pe-note').length)
 
 // 设置页组件（含 mount 时的配置/模型拉取）
 react.__enter('section')
