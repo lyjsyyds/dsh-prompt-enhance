@@ -123,6 +123,9 @@ const expect = (label, condition, extra) => {
 
 const config0 = await hit('/api/dsh-prompt-enhance/config')
 expect('GET config 默认跟随会话', config0.json?.config?.mode === 'session', config0)
+expect('默认强度为标准档', config0.json?.config?.strength === 'standard', config0.json?.config)
+expect('三档强度表随 config 下发', config0.json?.limits?.strengths?.length === 3, config0.json?.limits)
+expect('默认生效字数为标准档', config0.json?.limits?.effectiveChars === 420, config0.json?.limits)
 
 const models = await hit('/api/dsh-prompt-enhance/models')
 expect('GET models 返回分组', models.json?.groups?.[0]?.models?.length === 2, models)
@@ -132,6 +135,37 @@ const saved = await hit('/api/dsh-prompt-enhance/config', {
   body: { mode: 'custom', provider: 'deepseek', model: 'deepseek-reasoner', extraInstruction: '别加验收' }
 })
 expect('POST config 落盘并回读', saved.json?.config?.model === 'deepseek-reasoner', saved)
+
+const customChars = await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: {
+    mode: 'custom',
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    strength: 'deep',
+    maxChars: 700
+  }
+})
+expect(
+  'POST config 保存强度与自定义字数',
+  customChars.json?.config?.strength === 'deep' && customChars.json?.config?.maxChars === 700,
+  customChars.json?.config
+)
+expect('limits 回报自定义生效字数', customChars.json?.limits?.effectiveChars === 700, customChars.json?.limits)
+
+const badChars = await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: {
+    mode: 'custom',
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    strength: 'light',
+    maxChars: 10,
+    extraInstruction: '别加验收'
+  }
+})
+expect('越界自定义字数落回 null', badChars.json?.config?.maxChars === null, badChars.json?.config)
+expect('越界后按档位算字数', badChars.json?.limits?.effectiveChars === 160, badChars.json?.limits)
 
 const rejected = await hit('/api/dsh-prompt-enhance/config', {
   method: 'POST',
@@ -147,6 +181,13 @@ expect('POST enhance 成功', enhanced.status === 200 && enhanced.json?.ok === t
 expect('跟手选了自定义模型', enhanced.json?.meta?.model === 'deepseek-reasoner', enhanced.json?.meta)
 expect('剥掉了外层围栏与标签', enhanced.json?.text?.startsWith('把 /tmp/a'), enhanced.json?.text)
 expect('system 带上额外要求', String(calls.at(-1)?.system).includes('别加验收'), 'system missing extra')
+expect('system 带上生效字数', String(calls.at(-1)?.system).includes('160 字以内'), 'system missing limit')
+expect('system 带上当前强度档', String(calls.at(-1)?.system).includes('「轻」'), 'system missing strength')
+expect(
+  'meta 回报强度与字数',
+  enhanced.json?.meta?.chars === 160 && enhanced.json?.meta?.strength === 'light',
+  enhanced.json?.meta
+)
 expect('prepareCall 传了 maxTokens', calls[0]?.maxTokens === 2048, calls[0])
 
 const empty = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { text: '   ' } })

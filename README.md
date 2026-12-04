@@ -47,6 +47,18 @@ dsh plugin install --path ./dsh-prompt-enhance
 
 响应里的 `meta.source` 会告诉你这次走的是哪一条（`custom` / `session` / `default`）。
 
+## 增强强度与字数
+
+右键「增强」→ 设置面板里选强度，三档自带字数上限，也可以填自定义字数覆盖：
+
+| 强度 | 默认上限 | 写作风格 |
+|---|---|---|
+| 轻 | 160 字 | 只补最要命的缺口，保持原结构，能一段写完就不分点 |
+| 中 | 420 字 | 该补的维度补齐；长草稿或目标较多时用短分点 |
+| 深 | 900 字 | 允许补分点、验收标准、边界与失败处理，写到别人能直接照做 |
+
+自定义字数取值 60–2000，留空即跟随所选强度；越界值会被丢弃并按档位计算，面板上会显示当前生效上限。上限同时写进模型的系统提示（`6. 篇幅：… N 字以内`），响应 `meta.chars` 回报本次实际用的额度。
+
 ## 配置
 
 设置页保存到 `$DSH_HOME/prompt-enhance.json`：
@@ -57,11 +69,13 @@ dsh plugin install --path ./dsh-prompt-enhance
   "mode": "session",
   "provider": "",
   "model": "",
-  "extraInstruction": ""
+  "extraInstruction": "",
+  "strength": "standard",
+  "maxChars": null
 }
 ```
 
-`mode` 为 `session` 时忽略 provider/model。删掉该文件即回到默认。
+`mode` 为 `session` 时忽略 provider/model；`maxChars` 为 `null` 表示跟随 `strength` 的默认字数。删掉该文件即回到默认。
 
 ## 接口
 

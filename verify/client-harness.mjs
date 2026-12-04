@@ -300,6 +300,11 @@ for (const node of find(sectionTree, (n) => typeof n.type === 'function')) {
 expect('设置面板在线', Boolean(inner), inner?.type)
 expect('设置页拉取了 config+models', fetchCalls.some((c) => c.url.endsWith('/config')) && fetchCalls.some((c) => c.url.endsWith('/models')), fetchCalls.map((c) => c.url))
 expect('设置页出现「跟随会话主模型」', JSON.stringify(inner ?? sectionTree).includes('跟随会话主模型'), 'label missing')
+const panelText = JSON.stringify(inner ?? sectionTree)
+expect('设置页出现强度档位', panelText.includes('增强强度'), 'strength field missing')
+expect('设置页三档都在', panelText.includes('轻 · 160 字') && panelText.includes('中 · 420 字') && panelText.includes('深 · 900 字'), 'strength options missing')
+expect('设置页出现自定义字数输入', panelText.includes('自定义字数上限'), 'chars input missing')
+expect('设置页显示生效字数', panelText.includes('生效上限'), 'effective chars missing')
 
 console.log(fail.length === 0 ? '\nCLIENT_HARNESS_OK' : `\nCLIENT_HARNESS_FAILED (${fail.length})`)
 process.exitCode = fail.length === 0 ? 0 : 1
