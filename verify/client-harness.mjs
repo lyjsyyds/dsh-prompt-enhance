@@ -95,11 +95,31 @@ const windowStub = {
 }
 
 const fetchCalls = []
+// 用例可改写宿主返回的 config，验证「保存后回填」这类往返场景。
+let configOverride = null
 const fetchStub = async (url, init) => {
   fetchCalls.push({ url, init })
   const body = (payload) => ({ ok: true, status: 200, json: async () => payload })
   if (url.endsWith('/config'))
-    return body({ ok: true, proto: 1, config: { mode: 'session', provider: '', model: '', extraInstruction: '' } })
+    return body({
+      ok: true,
+      proto: 1,
+      config: { mode: 'session', provider: '', model: '', extraInstruction: '', ...(configOverride || {}) },
+      limits: {
+        strengths: [
+          { id: 'minimal', name: '极简', chars: 150 },
+          { id: 'brief', name: '精简', chars: 300 },
+          { id: 'standard', name: '标准', chars: 600 },
+          { id: 'detailed', name: '详细', chars: 1200 },
+          { id: 'deep', name: '深入', chars: 2000 },
+          { id: 'exhaustive', name: '彻底', chars: 3000 }
+        ],
+        defaultStrength: 'standard',
+        floorRatio: 0.75,
+        effectiveChars: 600,
+        floorChars: 450
+      }
+    })
   if (url.endsWith('/models'))
     return body({
       ok: true,
@@ -302,9 +322,79 @@ expect('设置页拉取了 config+models', fetchCalls.some((c) => c.url.endsWith
 expect('设置页出现「跟随会话主模型」', JSON.stringify(inner ?? sectionTree).includes('跟随会话主模型'), 'label missing')
 const panelText = JSON.stringify(inner ?? sectionTree)
 expect('设置页出现强度档位', panelText.includes('增强强度'), 'strength field missing')
-expect('设置页三档都在', panelText.includes('轻 · 160 字') && panelText.includes('中 · 420 字') && panelText.includes('深 · 900 字'), 'strength options missing')
-expect('设置页出现自定义字数输入', panelText.includes('自定义字数上限'), 'chars input missing')
-expect('设置页显示生效字数', panelText.includes('生效上限'), 'effective chars missing')
+expect(
+  '设置页六档都在',
+  ['极简 · 150 字', '精简 · 300 字', '标准 · 600 字', '详细 · 1200 字', '深入 · 2000 字', '彻底 · 3000 字'].every(
+    (text) => panelText.includes(text)
+  ),
+  'strength options missing'
+)
+expect('设置页出现自定义字数输入', panelText.includes('任意正整数'), 'chars input missing')
+expect('设置页显示生效区间', panelText.includes('生效区间：450–600 字'), 'effective chars missing')
+expect(
+  '设置页出现六套官方要求',
+  ['保留原意', '可执行步骤', '补验收标准', '约束与边界', '结构化输出', '简洁直给'].every((text) =>
+    panelText.includes(text)
+  ),
+  'extras missing'
+)
+expect('设置页讲清下限机制', panelText.includes('会自动补写'), 'floor hint missing')
+
+// ── 回归：保存后的回填不能把六档压低成标准档 ────────────────────────────────
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+const renderPanel = (key) => {
+  react.__enter(`${key}:outer`)
+  const tree = section.component({ sessionId: 's1' })
+  let out = null
+  for (const node of find(tree, (n) => typeof n.type === 'function')) {
+    try {
+      react.__enter(`${key}:inner`)
+      out = node.type({ ...node.props, sessionId: 's1' })
+      if (out) break
+    } catch (error) {
+      /* 试下一个候选子树 */
+    }
+  }
+  return out || tree
+}
+
+const panelWith = async (key, config) => {
+  configOverride = config
+  renderPanel(key)
+  await flush()
+  await flush()
+  return { tree: renderPanel(key), key }
+}
+
+const exhaustive = await panelWith('reg-exhaustive', { strength: 'exhaustive' })
+expect(
+  '回填「彻底」档不被改成标准档',
+  JSON.stringify(exhaustive.tree).includes('生效区间：2250–3000 字') &&
+    !JSON.stringify(exhaustive.tree).includes('生效区间：450–600 字'),
+  'strength round-trip broken'
+)
+const brief = await panelWith('reg-brief', { strength: 'brief' })
+expect('回填「精简」档不被改成标准档', JSON.stringify(brief.tree).includes('生效区间：225–300 字'), 'brief lost')
+const detailed = await panelWith('reg-detailed', { strength: 'detailed' })
+expect('回填「详细」档不被改成标准档', JSON.stringify(detailed.tree).includes('生效区间：900–1200 字'), 'detailed lost')
+
+// ── 回归：无改动时「保存」不可点，改过之后才亮 ──────────────────────────────
+const clean = await panelWith('reg-dirty', { strength: 'standard' })
+const cleanTree = clean.tree
+const savedBtn = find(cleanTree, (n) => n.type === 'button' && n.props?.children === '已保存')[0]
+expect('无改动时保存按钮显示「已保存」且禁用', Boolean(savedBtn) && savedBtn.props.disabled === true, savedBtn?.props)
+const ghostBtn = find(cleanTree, (n) => n.type === 'button' && n.props?.children === '清除')[0]
+expect('自定义字数为空时「清除」禁用', Boolean(ghostBtn) && ghostBtn.props.disabled === true, ghostBtn?.props)
+
+const chip = find(cleanTree, (n) => n.type === 'button' && n.props?.children === '详细 · 1200 字')[0]
+expect('找到「详细」档 chip', Boolean(chip), 'chip missing')
+chip?.props?.onClick?.({ preventDefault() {}, stopPropagation() {} })
+const dirtyTree = renderPanel(clean.key)
+const saveBtn = find(dirtyTree, (n) => n.type === 'button' && n.props?.children === '保存')[0]
+expect('改过档位后保存按钮可点', Boolean(saveBtn) && saveBtn.props.disabled !== true, saveBtn?.props)
+const dirtyClear = find(dirtyTree, (n) => n.type === 'button' && n.props?.children === '清除')[0]
+expect('改动后仍无自定义字数，「清除」保持禁用', dirtyClear?.props?.disabled === true, dirtyClear?.props)
 
 console.log(fail.length === 0 ? '\nCLIENT_HARNESS_OK' : `\nCLIENT_HARNESS_FAILED (${fail.length})`)
 process.exitCode = fail.length === 0 ? 0 : 1
