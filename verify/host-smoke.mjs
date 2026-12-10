@@ -7,6 +7,10 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'pe-'))
 
 const routes = new Map()
 const calls = []
+/** 测试脚本：按顺序喂给假模型，空了就用默认正文。 */
+const scripted = []
+const prepareScript = []
+const DEFAULT_REPLY = '```markdown\n增强后的提示词：\n把 /tmp/a 打包成 exe，验收：双击可运行。\n```'
 
 const fakeSession = {
   log: [
@@ -41,15 +45,21 @@ const ctx = {
       { provider, id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' }
     ],
     prepareCall: async (config) => {
+      const mode = prepareScript.length > 0 ? prepareScript.shift() : undefined
+      if (mode === 'reject-off' && config.reasoningEffort !== undefined) {
+        throw new Error('unsupported option reasoningEffort')
+      }
       calls.push(config)
       return {
         config,
         async *stream(options) {
           calls.push(options)
+          const step = scripted.length > 0 ? scripted.shift() : DEFAULT_REPLY
+          const body = typeof step === 'string' ? step : step.text
+          const finish = typeof step === 'string' ? 'stop' : step.finish || 'stop'
           yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
-          yield { type: 'text-delta', index: 0, text: '```markdown\n' }
-          yield { type: 'text-delta', index: 0, text: '增强后的提示词：\n把 /tmp/a 打包成 exe，验收：双击可运行。\n```' }
-          yield { type: 'finish', reason: 'stop' }
+          if (body) yield { type: 'text-delta', index: 0, text: body }
+          yield { type: 'finish', reason: finish }
         }
       }
     }
@@ -124,8 +134,16 @@ const expect = (label, condition, extra) => {
 const config0 = await hit('/api/dsh-prompt-enhance/config')
 expect('GET config 默认跟随会话', config0.json?.config?.mode === 'session', config0)
 expect('默认强度为标准档', config0.json?.config?.strength === 'standard', config0.json?.config)
-expect('三档强度表随 config 下发', config0.json?.limits?.strengths?.length === 3, config0.json?.limits)
-expect('默认生效字数为标准档', config0.json?.limits?.effectiveChars === 420, config0.json?.limits)
+expect('六档强度表随 config 下发', config0.json?.limits?.strengths?.length === 6, config0.json?.limits)
+expect('默认生效字数为标准档', config0.json?.limits?.effectiveChars === 600, config0.json?.limits)
+expect('默认下限是上限的 75%', config0.json?.limits?.floorChars === 450, config0.json?.limits)
+expect(
+  '档位覆盖 150–3000 六档',
+  config0.json?.limits?.strengths
+    ?.map((item) => item.chars)
+    .join(',') === '150,300,600,1200,2000,3000',
+  config0.json?.limits?.strengths
+)
 
 const models = await hit('/api/dsh-prompt-enhance/models')
 expect('GET models 返回分组', models.json?.groups?.[0]?.models?.length === 2, models)
@@ -159,13 +177,43 @@ const badChars = await hit('/api/dsh-prompt-enhance/config', {
     mode: 'custom',
     provider: 'deepseek',
     model: 'deepseek-reasoner',
-    strength: 'light',
-    maxChars: 10,
+    strength: 'brief',
+    maxChars: 0,
     extraInstruction: '别加验收'
   }
 })
-expect('越界自定义字数落回 null', badChars.json?.config?.maxChars === null, badChars.json?.config)
-expect('越界后按档位算字数', badChars.json?.limits?.effectiveChars === 160, badChars.json?.limits)
+expect('非正整数自定义字数落回 null', badChars.json?.config?.maxChars === null, badChars.json?.config)
+expect('落回后按档位算字数', badChars.json?.limits?.effectiveChars === 300, badChars.json?.limits)
+
+const unbounded = await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: {
+    mode: 'custom',
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    strength: 'brief',
+    maxChars: 50000
+  }
+})
+expect('自定义字数不设上限', unbounded.json?.config?.maxChars === 50000, unbounded.json?.config)
+expect('不设上限时按自定义值生效', unbounded.json?.limits?.effectiveChars === 50000, unbounded.json?.limits)
+
+const tiny = await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { maxChars: 1 }
+})
+expect('自定义字数不设下限', tiny.json?.limits?.effectiveChars === 1, tiny.json?.limits)
+
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: {
+    mode: 'custom',
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    strength: 'brief',
+    extraInstruction: '别加验收'
+  }
+})
 
 const rejected = await hit('/api/dsh-prompt-enhance/config', {
   method: 'POST',
@@ -173,19 +221,30 @@ const rejected = await hit('/api/dsh-prompt-enhance/config', {
 })
 expect('POST config 缺模型被拒', rejected.status === 400, rejected)
 
+const callBase = calls.length
+const sysBase = calls.filter((item) => typeof item.system === 'string').length
 const enhanced = await hit('/api/dsh-prompt-enhance/enhance', {
   method: 'POST',
   body: { sessionId: 's1', text: '帮我把 /tmp/a 打包成 exe' }
 })
+const systems = () => calls.filter((item) => typeof item.system === 'string')
+const sysAt = (index) => systems()[index]
 expect('POST enhance 成功', enhanced.status === 200 && enhanced.json?.ok === true, enhanced)
 expect('跟手选了自定义模型', enhanced.json?.meta?.model === 'deepseek-reasoner', enhanced.json?.meta)
 expect('剥掉了外层围栏与标签', enhanced.json?.text?.startsWith('把 /tmp/a'), enhanced.json?.text)
-expect('system 带上额外要求', String(calls.at(-1)?.system).includes('别加验收'), 'system missing extra')
-expect('system 带上生效字数', String(calls.at(-1)?.system).includes('160 字以内'), 'system missing limit')
-expect('system 带上当前强度档', String(calls.at(-1)?.system).includes('「轻」'), 'system missing strength')
+expect('system 带上额外要求', String(sysAt(sysBase)?.system).includes('别加验收'), String(sysAt(sysBase)?.system).slice(0, 60))
+expect('system 带上字数区间', String(sysAt(sysBase)?.system).includes('225–300 字'), 'system missing limit')
+expect('system 带上当前强度档', String(sysAt(sysBase)?.system).includes('「精简」'), 'system missing strength')
 expect(
-  'meta 回报强度与字数',
-  enhanced.json?.meta?.chars === 160 && enhanced.json?.meta?.strength === 'light',
+  '不足下限时自动补写',
+  enhanced.json?.meta?.passes >= 1 && calls.length > callBase + 1,
+  enhanced.json?.meta
+)
+expect(
+  'meta 回报强度与区间',
+  enhanced.json?.meta?.chars === 300 &&
+    enhanced.json?.meta?.floor === 225 &&
+    enhanced.json?.meta?.strength === 'brief',
   enhanced.json?.meta
 )
 expect('prepareCall 传了 maxTokens', calls[0]?.maxTokens === 2048, calls[0])
@@ -216,5 +275,101 @@ const noSession = await hit('/api/dsh-prompt-enhance/enhance', {
   body: { sessionId: 'missing', text: '简短草稿' }
 })
 expect('会话不存在时落默认目录', noSession.json?.meta?.source === 'default', noSession.json?.meta)
+
+// ── 字数下限：写不满就补写 ────────────────────────────────────────────────
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'session', strength: 'brief', maxChars: null }
+})
+
+const grownBody = '把 /tmp/a 打包成 exe，运行一次，记录退出码与耗时；'.repeat(9)
+scripted.push('先打包再验证', grownBody)
+const grown = await hit('/api/dsh-prompt-enhance/enhance', {
+  method: 'POST',
+  body: { sessionId: 's1', text: '把 a 打包成 exe' }
+})
+expect('不足下限触发补写', grown.json?.meta?.expanded === true, grown.json?.meta)
+expect('补写后落在区间内', grown.json?.text?.length >= 225 && grown.json?.text?.length <= 300, grown.json?.text?.length)
+expect('补写算第二次调用', grown.json?.meta?.passes === 2, grown.json?.meta)
+expect('补写后不再标不足', grown.json?.meta?.under === false, grown.json?.meta)
+
+scripted.push('先打包', '还是太短')
+const stillShort = await hit('/api/dsh-prompt-enhance/enhance', {
+  method: 'POST',
+  body: { sessionId: 's1', text: '把 a 打包成 exe' }
+})
+expect('补写不出来也不伪造', stillShort.json?.meta?.under === true, stillShort.json?.meta)
+expect('不足时仍交回文本', stillShort.json?.text === '还是太短', stillShort.json?.text)
+
+// ── 字数上限：第二道自压 + 第三道本地截断 ──────────────────────────────────
+const filler = '很长的说明文字。'.repeat(80)
+const longBody = `把 /tmp/a 打包成 exe 并验证：${filler}验收：双击可运行。`
+
+scripted.push(longBody, longBody)
+const forced = await hit('/api/dsh-prompt-enhance/enhance', {
+  method: 'POST',
+  body: { sessionId: 's1', text: '把 a 打包' }
+})
+expect('超长结果被收到上限内', forced.json?.text?.length <= 300, forced.json?.text?.length)
+expect('超长时跑了第二道压缩', forced.json?.meta?.passes === 2, forced.json?.meta)
+expect('压不动就本地截断', forced.json?.meta?.truncated === true, forced.json?.meta)
+expect('回报压缩前的长度', forced.json?.meta?.drafted > 300, forced.json?.meta)
+expect('截断后以句末收尾', /[。！？；]$/.test(String(forced.json?.text)), forced.json?.text?.slice(-12))
+
+scripted.push(longBody, '把 /tmp/a 打包成 exe，验收：双击可运行。')
+const packed = await hit('/api/dsh-prompt-enhance/enhance', {
+  method: 'POST',
+  body: { sessionId: 's1', text: '把 a 打包' }
+})
+expect('第二道压短了就采用压缩稿', packed.json?.meta?.replaced === true, packed.json?.meta)
+expect('压缩稿在限额内', packed.json?.text?.length <= 300, packed.json?.text?.length)
+expect('采用压缩稿时不标截断', packed.json?.meta?.truncated === false, packed.json?.meta)
+
+// ── 空正文：思考吃光预算 → 关思考 + 加预算重试 ─────────────────────────────
+const rich = '把本周事项写成四段：本周完成、进行中、风险与求助、下周计划。'.repeat(60)
+
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'session', strength: 'deep', maxChars: null }
+})
+
+const beforeRetry = calls.length
+scripted.push({ text: '', finish: 'max-tokens' }, rich)
+const retried = await hit('/api/dsh-prompt-enhance/enhance', {
+  method: 'POST',
+  body: { sessionId: 's1', text: '帮我写个周报' }
+})
+expect('首次调用就关掉思考', calls[beforeRetry]?.reasoningEffort === 'off', calls[beforeRetry])
+expect('空正文 + max-tokens 触发重试', calls.length - beforeRetry === 4, (calls.length - beforeRetry) / 2)
+expect('重试把预算翻倍', calls[beforeRetry + 2]?.maxTokens === 6400, calls[beforeRetry + 2]?.maxTokens)
+expect(
+  '重试后拿到正文',
+  retried.json?.ok === true && String(retried.json?.text).length >= 1500,
+  retried.json?.meta || retried.json?.error
+)
+
+// ── 适配器不认 reasoningEffort：回落默认调用 ──────────────────────────────
+const beforeFallback = calls.length
+prepareScript.push('reject-off')
+scripted.push(rich)
+const fellBack = await hit('/api/dsh-prompt-enhance/enhance', {
+  method: 'POST',
+  body: { sessionId: 's1', text: '帮我写个周报' }
+})
+expect('适配器拒绝 reasoningEffort 时回落', fellBack.json?.ok === true, fellBack.json?.error)
+expect('回落调用不带该键', calls[beforeFallback]?.reasoningEffort === undefined, calls[beforeFallback])
+expect('回落只重试一次', calls.length - beforeFallback === 2, (calls.length - beforeFallback) / 2)
+
+// ── 仍然空正文：给出可执行的错误，不交白卷 ────────────────────────────────
+scripted.push({ text: '', finish: 'stop' })
+const blank = await hit('/api/dsh-prompt-enhance/enhance', {
+  method: 'POST',
+  body: { sessionId: 's1', text: '帮我写个周报' }
+})
+expect(
+  '空正文给出可执行错误',
+  blank.status === 502 && /输出正文/.test(String(blank.json?.error?.message)),
+  blank.json?.error
+)
 
 console.log('\nDSH_HOME =', process.env.DSH_HOME)
