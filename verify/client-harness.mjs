@@ -34,22 +34,30 @@ const react = {
     if (!(index in arr)) arr[index] = { current: init }
     return arr[index]
   },
-  useEffect(fn) {
+  useEffect(fn, deps) {
     const index = cursor++
     const id = `${currentKey}#${index}`
-    if (ranEffects.has(id)) return
-    ranEffects.add(id)
+    const prev = cleanups.get(id)
+    const changed =
+      prev === undefined ||
+      deps === undefined ||
+      !Array.isArray(deps) ||
+      !Array.isArray(prev.deps) ||
+      deps.length !== prev.deps.length ||
+      deps.some((value, at) => !Object.is(value, prev.deps[at]))
+    if (!changed) return
+    if (typeof prev?.cleanup === 'function') prev.cleanup()
     try {
       const cleanup = fn()
-      // 真 React 要等卸载才清理；这里挂起，让监听器活到测试结束。
-      if (typeof cleanup === 'function') cleanups.set(id, cleanup)
+      // 不用 deps 的 effect 每次渲染都重跑；带 deps 的按浅比较决定，和 React 一样。
+      cleanups.set(id, { deps, cleanup })
     } catch (error) {
       console.error('effect failed', id, error)
       throw error
     }
   },
-  useLayoutEffect(fn) {
-    react.useEffect(fn)
+  useLayoutEffect(fn, deps) {
+    react.useEffect(fn, deps)
   },
   useCallback(fn) {
     return fn
@@ -97,14 +105,16 @@ const windowStub = {
 const fetchCalls = []
 // 用例可改写宿主返回的 config，验证「保存后回填」这类往返场景。
 let configOverride = null
+// 用例可改写 /enhance 的响应，模拟 UNCHANGED、元信息等。
+let enhanceOverride = null
 const fetchStub = async (url, init) => {
   fetchCalls.push({ url, init })
   const body = (payload) => ({ ok: true, status: 200, json: async () => payload })
   if (url.endsWith('/config'))
     return body({
       ok: true,
-      proto: 1,
-      config: { mode: 'session', provider: '', model: '', extraInstruction: '', ...(configOverride || {}) },
+      proto: 2,
+      config: { mode: 'session', provider: '', model: '', extraInstruction: '', referenceContext: true, ...(configOverride || {}) },
       limits: {
         strengths: [
           { id: 'minimal', name: '极简', chars: 150 },
@@ -130,7 +140,8 @@ const fetchStub = async (url, init) => {
     return body({
       ok: true,
       text: '重写后的提示词',
-      meta: { provider: 'deepseek', model: 'deepseek-chat', source: 'session', ms: 1200, grown: false }
+      meta: { provider: 'deepseek', model: 'deepseek-chat', source: 'session', ms: 1200, grown: false },
+      ...(enhanceOverride || {})
     })
   return { ok: false, status: 404, json: async () => ({ ok: false, error: { code: 'NOT_FOUND', message: 'x' } }) }
 }
@@ -224,12 +235,17 @@ expect('缺 inputActions 时返回 null', bare == null, bare)
 // 正常渲染
 react.__enter('button')
 const drafts = []
+const inserts = []
 const inputActions = {
   setDraft(text) {
     drafts.push(text)
   },
-  insertText: () => true,
-  captureInsertion: () => ({}),
+  insertText(text, span) {
+    inserts.push({ text, span })
+    if (text) drafts.push(text)
+    return true
+  },
+  captureInsertion: () => ({ start: 0, end: 0, draftRev: 3 }),
   persistDraft() {},
   submit() {}
 }
@@ -258,10 +274,11 @@ expect('右键不抛错', true)
 
 // 空草稿 → 提示气泡出现，动画结束即消失
 react.__enter('button-empty')
-const emptyProps = { sessionId: 's1', useInput: (sel) => (typeof sel === 'function' ? sel({ draft: '', phase: 'plain' }) : { draft: '', phase: 'plain' }), inputActions }
+const emptyProps = { sessionId: 's-empty', useInput: (sel) => (typeof sel === 'function' ? sel({ draft: '', phase: 'plain' }) : { draft: '', phase: 'plain' }), inputActions }
 const emptyTree = bar.component(emptyProps)
 const emptyBtn = find(emptyTree, (n) => n.type === 'button' && n.props?.onClick)[0]
 await emptyBtn.props.onClick(event)
+await new Promise((r) => setTimeout(r, 5))
 react.__enter('button-empty')
 const notedTree = bar.component(emptyProps)
 const noteEl = find(notedTree, (n) => n.props?.className === 'dsh-pe-note')[0]
@@ -279,6 +296,7 @@ expect('提示自带淡出动画', /@keyframes dsh-pe-note-life/.test(source), '
 react.__enter('button-empty')
 const awayBtn = find(bar.component(emptyProps), (n) => n.type === 'button' && n.props?.onClick)[0]
 await awayBtn.props.onClick(event)
+await new Promise((r) => setTimeout(r, 5))
 react.__enter('button-empty')
 expect('再次叫出提示', Boolean(find(bar.component(emptyProps), (n) => n.props?.className === 'dsh-pe-note')[0]))
 documentStub.dispatch('pointerdown', { target: { id: 'outside' } })
@@ -288,6 +306,7 @@ expect('点别处提示消失', !find(bar.component(emptyProps), (n) => n.props?
 react.__enter('button-empty')
 const insideBtn = find(bar.component(emptyProps), (n) => n.type === 'button' && n.props?.onClick)[0]
 await insideBtn.props.onClick(event)
+await new Promise((r) => setTimeout(r, 5))
 react.__enter('button-empty')
 const insideTree = bar.component(emptyProps)
 const insideTarget = { id: 'inside' }
@@ -395,6 +414,169 @@ const saveBtn = find(dirtyTree, (n) => n.type === 'button' && n.props?.children 
 expect('改过档位后保存按钮可点', Boolean(saveBtn) && saveBtn.props.disabled !== true, saveBtn?.props)
 const dirtyClear = find(dirtyTree, (n) => n.type === 'button' && n.props?.children === '清除')[0]
 expect('改动后仍无自定义字数，「清除」保持禁用', dirtyClear?.props?.disabled === true, dirtyClear?.props)
+
+// ── v1.4：引用芯片保留、撤销、切会话续跑、UNCHANGED、上下文开关 ─────────────
+const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+
+// 1) 引用芯片保留：用 insertText 分纯文本段写，芯片所在区间不碰
+enhanceOverride = null
+const chipOccurrence = [{ offset: 4, length: 10, clipboardText: '@README.md', label: 'README.md' }]
+const chipActions = {
+  inserted: [],
+  setDraftCalls: [],
+  insertText(text, span) {
+    this.inserted.push({ text, span })
+    return true
+  },
+  captureInsertion() {
+    return { start: 0, end: 0, draftRev: 7 + this.inserted.length }
+  },
+  setDraft(text) {
+    this.setDraftCalls.push(text)
+  },
+  persistDraft() {},
+  submit() {}
+}
+const chipProps = (draftText) => ({
+  sessionId: 's-chip',
+  useInput: (selector) =>
+    selector({ draft: draftText, draftRev: 7, phase: 'plain', occurrences: chipOccurrence, claim: undefined }),
+  inputActions: chipActions
+})
+const chipBefore = '帮我改 @README.md 这段'
+react.__enter('chip-btn')
+const chipTree = bar.component(chipProps(chipBefore))
+const chipBtn = find(chipTree, (n) => n.type === 'button' && n.props?.onClick)[0]
+await chipBtn.props.onClick(event)
+await settle()
+expect('带芯片草稿用 insertText 写回', chipActions.inserted.length === 2, chipActions.inserted)
+expect('没有退回 setDraft（芯片不丢）', chipActions.setDraftCalls.length === 0, chipActions.setDraftCalls)
+const chipSpans = chipActions.inserted.map((item) => item.span)
+expect(
+  '芯片区间 [4,5) 不被覆盖',
+  chipSpans.every((span) => span.end <= 4 || span.start >= 5),
+  chipSpans
+)
+expect(
+  '纯文本段替换为改写稿（从后往前）',
+  chipActions.inserted[0]?.text === '重写后的提示词' &&
+    chipActions.inserted[0]?.span?.start === 5 &&
+    chipActions.inserted[1]?.span?.start === 0 &&
+    chipActions.inserted[1]?.text === '',
+  chipActions.inserted
+)
+const chipBody = String(fetchCalls.filter((c) => c.url.endsWith('/enhance')).at(-1)?.init?.body)
+expect('发给模型的是无路径短标记', chipBody.includes('[引用1: README.md]') && !chipBody.includes('@README.md'), chipBody)
+expect('放回输入框的稿件不含私有占位符', !/[\uE100-\uE11D\uFFFC]/.test(JSON.stringify(chipActions.inserted)))
+
+// 2) 替换完成后按钮变撤销；撤销把原文字写回纯文本段，芯片继续保留
+const chipProduced = '帮我改 @README.md重写后的提示词'
+react.__enter('chip-btn')
+bar.component(chipProps(chipProduced))
+react.__enter('chip-btn')
+const afterApply = bar.component(chipProps(chipProduced))
+const undoBtn = find(afterApply, (n) => n.type === 'button' && n.props?.['data-undo'] === 'true')[0]
+expect('替换落地后按钮变成撤销', Boolean(undoBtn) && undoBtn?.props?.children?.[1]?.props?.children === '撤销', undoBtn?.props)
+const beforeUndo = chipActions.inserted.length
+undoBtn?.props?.onClick?.(event)
+await settle()
+const undoInserts = chipActions.inserted.slice(beforeUndo)
+expect('撤销写回原纯文本', undoInserts[0]?.text === '帮我改  这段' && undoInserts[0]?.span?.start === 5 && undoInserts[0]?.span?.end === 12, undoInserts)
+expect('撤销同样不覆盖芯片', undoInserts.every((item) => item.span.end <= 4 || item.span.start >= 5), undoInserts)
+expect('撤销全程不用 setDraft', chipActions.setDraftCalls.length === 0, chipActions.setDraftCalls)
+
+// 3) 切走会话任务继续跑，回来时自动写入
+const switchActions = {
+  inserted: [],
+  insertText(text, span) {
+    this.inserted.push({ text, span })
+    return true
+  },
+  captureInsertion: () => ({ start: 0, end: 0, draftRev: 2 }),
+  setDraft() {},
+  persistDraft() {},
+  submit() {}
+}
+const switchA = (draftText) => ({
+  sessionId: 's-switch-A',
+  useInput: (selector) => selector({ draft: draftText, draftRev: 2, phase: 'plain', occurrences: [], claim: undefined }),
+  inputActions: switchActions
+})
+const switchB = {
+  sessionId: 's-switch-B',
+  useInput: (selector) => selector({ draft: '草稿B', draftRev: 5, phase: 'plain', occurrences: [], claim: undefined }),
+  inputActions: switchActions
+}
+react.__enter('btn-switch')
+const switchTree = bar.component(switchA('草稿A'))
+const switchBtn = find(switchTree, (n) => n.type === 'button' && n.props?.onClick)[0]
+switchBtn.props.onClick(event)
+// 立刻切到 B：组件复用、sessionId 改变；请求仍在飞
+react.__enter('btn-switch')
+bar.component(switchB)
+await settle()
+expect('切走后不把结果写进别的会话', switchActions.inserted.length === 0, switchActions.inserted)
+react.__enter('btn-switch')
+bar.component(switchA('草稿A'))
+expect('切回后停放的结果自动写入', switchActions.inserted.length === 1 && switchActions.inserted[0].text === '重写后的提示词', switchActions.inserted)
+react.__enter('btn-switch')
+bar.component(switchA('重写后的提示词'))
+react.__enter('btn-switch')
+const switchBackTree = bar.component(switchA('重写后的提示词'))
+expect('切回写入后同样可撤销', Boolean(find(switchBackTree, (n) => n.type === 'button' && n.props?.['data-undo'] === 'true')[0]))
+
+// 4) UNCHANGED：不改稿、不报错，只提示无需改写
+const unchangedActions = {
+  inserted: 0,
+  setDraftCalls: 0,
+  insertText() {
+    this.inserted += 1
+    return true
+  },
+  captureInsertion: () => ({ start: 0, end: 0, draftRev: 1 }),
+  setDraft() {
+    this.setDraftCalls += 1
+  },
+  persistDraft() {},
+  submit() {}
+}
+enhanceOverride = {
+  ok: true,
+  kind: 'unchanged',
+  unchanged: true,
+  text: '原稿',
+  meta: { provider: 'deepseek', model: 'deepseek-chat', source: 'session', ms: 100, grown: false }
+}
+const unchangedProps = {
+  sessionId: 's-unchanged',
+  useInput: (selector) => selector({ draft: '原稿', draftRev: 1, phase: 'plain', occurrences: [], claim: undefined }),
+  inputActions: unchangedActions
+}
+react.__enter('btn-unchanged')
+const unchangedTree = bar.component(unchangedProps)
+const unchangedBtn = find(unchangedTree, (n) => n.type === 'button' && n.props?.onClick)[0]
+await unchangedBtn.props.onClick(event)
+await settle()
+react.__enter('btn-unchanged')
+const unchangedAfter = bar.component(unchangedProps)
+const unchangedNote = find(unchangedAfter, (n) => n.props?.className === 'dsh-pe-note')[0]
+expect('UNCHANGED 不改写草稿', unchangedActions.inserted === 0 && unchangedActions.setDraftCalls === 0, unchangedActions)
+expect('UNCHANGED 提示无需改写', String(unchangedNote?.props?.children).includes('无需改写'), unchangedNote?.props)
+enhanceOverride = null
+
+// 5) 设置页上下文开关：默认勾选，取消后保存会带上 referenceContext:false
+const ctxPanel = await panelWith('ctx-panel', { referenceContext: true })
+const ctxCheckbox = find(ctxPanel.tree, (n) => n.type === 'input' && n.props?.type === 'checkbox')[0]
+expect('设置页出现上下文勾选框', Boolean(ctxCheckbox) && ctxCheckbox.props.checked === true, ctxCheckbox?.props)
+expect('设置页说明读什么上下文', JSON.stringify(ctxPanel.tree).includes('只读文字'), 'context hint missing')
+ctxCheckbox?.props?.onChange?.({ target: { checked: false } })
+const ctxDirty = renderPanel('ctx-panel')
+const ctxSave = find(ctxDirty, (n) => n.type === 'button' && n.props?.children === '保存')[0]
+expect('取消上下文后保存可点', Boolean(ctxSave) && ctxSave.props.disabled !== true, ctxSave?.props)
+ctxSave?.props?.onClick?.(event)
+await settle()
+const ctxPost = fetchCalls.filter((c) => c.url.endsWith('/config') && c.init?.method === 'POST').at(-1)
+expect('保存把 referenceContext:false 发给宿主', String(ctxPost?.init?.body).includes('"referenceContext":false'), ctxPost?.init?.body)
 
 console.log(fail.length === 0 ? '\nCLIENT_HARNESS_OK' : `\nCLIENT_HARNESS_FAILED (${fail.length})`)
 process.exitCode = fail.length === 0 ? 0 : 1

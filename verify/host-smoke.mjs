@@ -11,6 +11,8 @@ const calls = []
 const scripted = []
 const prepareScript = []
 const DEFAULT_REPLY = '```markdown\n增强后的提示词：\n把 /tmp/a 打包成 exe，验收：双击可运行。\n```'
+let historyMessages = []
+let modelInfoOverride = { context: { contextWindow: 128000 }, limits: { maxOutputTokens: 16000 } }
 
 const fakeSession = {
   log: [
@@ -19,7 +21,8 @@ const fakeSession = {
       type: 'request/header',
       data: { header: { config: { provider: 'deepseek', model: 'deepseek-chat', maxTokens: 4096 } } }
     }
-  ]
+  ],
+  deriveMessages: () => historyMessages
 }
 
 const ctx = {
@@ -44,6 +47,7 @@ const ctx = {
       { provider, id: 'deepseek-chat', name: 'DeepSeek Chat' },
       { provider, id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' }
     ],
+    resolveModelInfo: async () => modelInfoOverride,
     prepareCall: async (config) => {
       const mode = prepareScript.length > 0 ? prepareScript.shift() : undefined
       if (mode === 'reject-off' && config.reasoningEffort !== undefined) {
@@ -57,7 +61,8 @@ const ctx = {
           const step = scripted.length > 0 ? scripted.shift() : DEFAULT_REPLY
           const body = typeof step === 'string' ? step : step.text
           const finish = typeof step === 'string' ? 'stop' : step.finish || 'stop'
-          yield { type: 'reasoning-delta', index: 0, text: 'thinking' }
+          const reasoning = typeof step === 'string' ? 'thinking' : step.reasoning !== undefined ? step.reasoning : 'thinking'
+          if (reasoning) yield { type: 'reasoning-delta', index: 0, text: reasoning }
           if (body) yield { type: 'text-delta', index: 0, text: body }
           yield { type: 'finish', reason: finish }
         }
@@ -247,7 +252,7 @@ expect(
     enhanced.json?.meta?.strength === 'brief',
   enhanced.json?.meta
 )
-expect('prepareCall 传了 maxTokens', calls[0]?.maxTokens === 2048, calls[0])
+expect('起始预算 = 基础 + 思考余量', calls[0]?.maxTokens === 3548 && calls[0]?.reasoningEffort === 'off', calls[0])
 
 const empty = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { text: '   ' } })
 expect('空草稿被拒', empty.status === 400 && empty.json?.error?.code === 'NO_TEXT', empty)
@@ -341,7 +346,7 @@ const retried = await hit('/api/dsh-prompt-enhance/enhance', {
 })
 expect('首次调用就关掉思考', calls[beforeRetry]?.reasoningEffort === 'off', calls[beforeRetry])
 expect('空正文 + max-tokens 触发重试', calls.length - beforeRetry === 4, (calls.length - beforeRetry) / 2)
-expect('重试把预算翻倍', calls[beforeRetry + 2]?.maxTokens === 6400, calls[beforeRetry + 2]?.maxTokens)
+expect('重试把预算翻倍', calls[beforeRetry + 2]?.maxTokens === 9400, calls[beforeRetry + 2]?.maxTokens)
 expect(
   '重试后拿到正文',
   retried.json?.ok === true && String(retried.json?.text).length >= 1500,
@@ -361,15 +366,135 @@ expect('回落调用不带该键', calls[beforeFallback]?.reasoningEffort === un
 expect('回落只重试一次', calls.length - beforeFallback === 2, (calls.length - beforeFallback) / 2)
 
 // ── 仍然空正文：给出可执行的错误，不交白卷 ────────────────────────────────
-scripted.push({ text: '', finish: 'stop' })
+scripted.push({ text: '', finish: 'stop', reasoning: '' }, { text: '', finish: 'stop', reasoning: '' })
 const blank = await hit('/api/dsh-prompt-enhance/enhance', {
   method: 'POST',
   body: { sessionId: 's1', text: '帮我写个周报' }
 })
 expect(
   '空正文给出可执行错误',
-  blank.status === 502 && /输出正文/.test(String(blank.json?.error?.message)),
+  blank.status === 502 && /没有返回任何文本/.test(String(blank.json?.error?.message)),
   blank.json?.error
 )
+
+// ── 自适应预算：模型声明容量、reasoning 字符、error 结束也重试 ───────────────
+
+// 1) 目标渠道（非 deepseek）要带 sessionId
+const beforeNonDeepseek = calls.length
+scripted.push('把周报写清楚：包含本周完成、进行中、风险与下周计划四部分，中文。')
+modelInfoOverride = { context: { contextWindow: 128000 }, limits: { maxOutputTokens: 16000 } }
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'opencode', model: 'm1', strength: 'deep', maxChars: null }
+})
+await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+const nonDeepseekOpts = calls.slice(beforeNonDeepseek).find((c) => c && c.messages)
+expect('非 deepseek 渠道带上 sessionId', nonDeepseekOpts?.sessionId === 's1', nonDeepseekOpts?.sessionId)
+
+// 2) 模型声明的输出上限会压住起始预算（不超过声明的容量）
+modelInfoOverride = { context: { contextWindow: 128000 }, limits: { maxOutputTokens: 3000 } }
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'capped', model: 'cap-3000', strength: 'brief', maxChars: null }
+})
+const beforeCap = calls.length
+// 用一条长度落在 225–300 区间内的稿子，避免触发补写
+const capReply = '把周报按本周完成、进行中、风险与下周计划四段写清楚，每项写事项、进展和结果，中文，面向直属上级，不虚构数据，最后附一句需要补充的内容。'.repeat(2)
+scripted.push(capReply)
+await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+expect('起始预算被模型声明容量压住', calls[beforeCap]?.maxTokens === 3000, calls[beforeCap]?.maxTokens)
+
+// 3) 思考吃光预算但 finish 是普通 stop：按 reasoning 字符识别并翻倍重试
+modelInfoOverride = { context: { contextWindow: 128000 }, limits: { maxOutputTokens: 16000 } }
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'deepseek', model: 'deepseek-reasoner', strength: 'deep', maxChars: null }
+})
+const beforeReasoning = calls.length
+scripted.push({ text: '', finish: 'stop', reasoning: '思考了很久…'.repeat(20) }, rich)
+const reasonRetry = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+expect('只有思考没有正文时按 reasoning 重试', reasonRetry.json?.ok === true, reasonRetry.json?.error)
+expect('reasoning 重试预算翻倍', calls[beforeReasoning + 2]?.maxTokens === 9400, calls[beforeReasoning + 2]?.maxTokens)
+
+// 4) finish 是 error（有些适配器把预算耗尽报成普通错误）也要重试
+const beforeErrorFinish = calls.length
+scripted.push({ text: '', finish: { kind: 'error', failure: { message: 'max_tokens exceeded while thinking' } }, reasoning: '思考中…'.repeat(10) }, rich)
+const errorRetry = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+expect('error 结束 + 空正文 + 预算耗尽也重试', errorRetry.json?.ok === true, errorRetry.json?.error)
+expect('error 重试预算翻倍', calls[beforeErrorFinish + 2]?.maxTokens === 9400, calls[beforeErrorFinish + 2]?.maxTokens)
+
+// 5) 预算已到声明上限仍只有思考 → EMPTY_REASONING
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'capped', model: 'cap-reasoning', strength: 'brief', maxChars: null }
+})
+modelInfoOverride = { context: { contextWindow: 128000 }, limits: { maxOutputTokens: 3000 } }
+scripted.push({ text: '', finish: 'stop', reasoning: '一直在想…'.repeat(20) })
+const emptyReasoning = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+expect('到顶仍只有思考报 EMPTY_REASONING', emptyReasoning.json?.error?.code === 'EMPTY_REASONING', emptyReasoning.json?.error)
+
+// ── 输出协议与反问守门 ─────────────────────────────────────────────────────
+modelInfoOverride = { context: { contextWindow: 128000 }, limits: { maxOutputTokens: 16000 } }
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'deepseek', model: 'deepseek-reasoner', strength: 'brief', maxChars: 90, referenceContext: false }
+})
+const plainReply = '把日报整理成今日完成、进行中、明日计划三部分，每部分用短分点列出，保留原有项目名与数据，中文，200 字内，面向直属上级，完成后核对数字一致。'
+
+// UNCHANGED 标签 → 不改写，原稿保留，不报错
+scripted.push('UNCHANGED\n帮我写个周报')
+const unchanged = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+expect('UNCHANGED 不再当失败', unchanged.json?.ok === true && unchanged.json?.unchanged === true && unchanged.json?.kind === 'unchanged', unchanged.json)
+expect('UNCHANGED 交回原文', unchanged.json?.text === '帮我写个周报', unchanged.json?.text)
+
+// 通篇反问 → 严格重试一次
+scripted.push('【澄清】请问这份周报是给谁看的？需要哪些板块？')
+scripted.push(plainReply)
+const strict = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+expect('只回反问时换严格指令重试', strict.json?.ok === true && strict.json?.meta?.guard === 'strict-fallback', strict.json?.meta || strict.json?.error)
+
+// 反问混在可用改写后面 → 本地剔除句子，不额外调用
+const beforeTrim = calls.length
+scripted.push(plainReply + '请问需要英文版吗？')
+const trimmed = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '帮我写个周报' } })
+expect('混着反问时本地剔除', trimmed.json?.ok === true && trimmed.json?.meta?.guard === 'question-trimmed', trimmed.json?.meta)
+expect('剔除后不含反问句', !/[?？]/.test(String(trimmed.json?.text)) && !/请问/.test(String(trimmed.json?.text)), trimmed.json?.text)
+expect('剔除不额外调用模型', calls.length - beforeTrim === 2, calls.length - beforeTrim)
+
+// ── 对话历史：作为数据注入、可用开关关闭 ───────────────────────────────────
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'deepseek', model: 'deepseek-reasoner', strength: 'brief', maxChars: 90, referenceContext: true }
+})
+historyMessages = [
+  { role: 'user', content: [{ type: 'text', text: '上一个话题：周报要发给张三，每周五提交' }] },
+  { role: 'assistant', content: [{ type: 'text', text: '好的，周报按四段写。' }] }
+]
+const beforeHistory = calls.length
+scripted.push(plainReply)
+const withHistory = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '接着上面的写周报' } })
+const historyOpts = calls.slice(beforeHistory).find((c) => c && c.messages)
+expect('开启上下文时命中历史', withHistory.json?.meta?.mode === 'context' && withHistory.json?.meta?.historyTurns === 2, withHistory.json?.meta)
+expect('历史以 JSON 数据形式附加', /Conversation history follows as a JSON array/.test(String(historyOpts?.messages?.[0]?.content?.[0]?.text)) && String(historyOpts?.messages?.[0]?.content?.[0]?.text).includes('周报要发给张三'), 'history missing')
+expect('历史不进正文', !String(withHistory.json?.text).includes('张三'), withHistory.json?.text)
+
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'deepseek', model: 'deepseek-reasoner', strength: 'brief', maxChars: 90, referenceContext: false }
+})
+const beforeNoHistory = calls.length
+scripted.push(plainReply)
+const withoutHistory = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '接着上面的写周报' } })
+const noHistoryOpts = calls.slice(beforeNoHistory).find((c) => c && c.messages)
+expect('关闭上下文后不注入历史', withoutHistory.json?.meta?.mode === 'plain' && !String(noHistoryOpts?.messages?.[0]?.content?.[0]?.text).includes('Conversation history'), withoutHistory.json?.meta)
+
+// ── 私有占位符不进结果 ─────────────────────────────────────────────────────
+scripted.push('把\uE100 /tmp/a 打包成 exe，验收：双击可运行。')
+await hit('/api/dsh-prompt-enhance/config', {
+  method: 'POST',
+  body: { mode: 'custom', provider: 'deepseek', model: 'deepseek-reasoner', strength: 'brief', maxChars: 30, referenceContext: false }
+})
+const stripped = await hit('/api/dsh-prompt-enhance/enhance', { method: 'POST', body: { sessionId: 's1', text: '把 a 打包' } })
+expect('输出里的私有占位符被剥掉', stripped.json?.ok === true && !/[\uE100-\uE11D\uFFFC]/.test(String(stripped.json?.text)), stripped.json?.text || stripped.json?.error)
 
 console.log('\nDSH_HOME =', process.env.DSH_HOME)

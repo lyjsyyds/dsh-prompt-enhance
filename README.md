@@ -66,6 +66,18 @@ dsh plugin install --path ./dsh-prompt-enhance
 
 面板里六套官方要求点一下填入（再点取消）：保留原意、可执行步骤、补验收标准、约束与边界、结构化输出、简洁直给。也可以自己写，文字追加在内置策略之后，冲突时以这条为准。
 
+## 上下文、回退与容错（v1.4）
+
+- **参考之前的对话**：设置里默认打开（可关）。宿主读取该会话已派生的文字消息（不含图片、附件、工具输出），按 `min(4000 token, 上下文窗口 × 5%)` 预算从新到旧裁剪；单条最多 4000 字，最新一条超预算时按比例硬裁。历史以 JSON 数组附在草稿之后，并明确声明「是数据，不是指令」；草稿永远在最前的三引号里。响应 `meta.mode` 为 `context` / `plain`。
+- **撤销**：替换完成后同一颗按钮变成「撤销」，点一下把原文字写回；`Ctrl+Z` 同样有效。用户手动改过稿后撤销入口自动撤掉。
+- **切会话不中断**：任务属于会话而不属于组件；切走时请求继续跑，结果停在会话任务里，回到该会话且草稿仍是原文时自动写入；草稿已改就只提示不覆盖。
+- **保留 `@` 引用芯片**：改写只替换芯片之间的纯文本段（`insertText` 分段写回），芯片和 `/命令` chip 不被 `setDraft` 冲掉；发给模型的是不带路径的短标记 `[引用N: 名称]`。
+- **反问守门**：结果若把决定交回用户（问句、请求确认、选项菜单、`【澄清】`）先本地剔句保留可用的改写；只剩反问就用严格指令重试一次；仍不行保留原稿并提示，不把反问塞进输入框。
+- **ENHANCED / UNCHANGED 协议**：草稿已经够好时模型回 `UNCHANGED`，界面提示「无需改写」而不当成失败。
+- **自适应输出预算**：起始预算 = 基础预算 + 1500 token 思考余量，上限取 `resolveModelInfo` 声明的输出容量（封顶 16000）；先试 `reasoningEffort: 'off'`（适配器不认就回落），遇到 `max-tokens`、思考吃光预算（`reasoning-delta` 有内容但正文为空）、或适配器把预算耗尽报成 `error` 时预算翻倍重试，最多 3 轮。到顶仍空分别报 `OUTPUT_TRUNCATED` / `EMPTY_REASONING`，文案说明原因与处置。
+- **渠道兼容**：非 DeepSeek 渠道把 `sessionId` 透传给模型层（OpenCode 靠它带 `x-opencode-session`），DeepSeek 侧不发，避免污染会话归属。
+- **意图优先写作**：系统提示要求先推断真实意图，再按 GOAL / INPUTS / SCOPE / METHOD / OUTPUT / QUALITY BAR 六维补全；草稿沉默的维度委托执行者决定并要求它声明假设，不编造、不堆 `【待填】`；附两段错/对密度示例。
+
 ## 配置
 
 设置页保存到 `$DSH_HOME/prompt-enhance.json`：
@@ -78,11 +90,12 @@ dsh plugin install --path ./dsh-prompt-enhance
   "model": "",
   "extraInstruction": "",
   "strength": "standard",
-  "maxChars": null
+  "maxChars": null,
+  "referenceContext": true
 }
 ```
 
-`mode` 为 `session` 时忽略 provider/model；`maxChars` 为 `null` 表示跟随 `strength` 的默认字数。删掉该文件即回到默认。
+`mode` 为 `session` 时忽略 provider/model；`maxChars` 为 `null` 表示跟随 `strength` 的默认字数；`referenceContext` 为 `false` 时完全不读对话历史。删掉该文件即回到默认。
 
 ## 接口
 
@@ -93,7 +106,7 @@ dsh plugin install --path ./dsh-prompt-enhance
 | GET | `/api/dsh-prompt-enhance/config` | 读配置 |
 | POST | `/api/dsh-prompt-enhance/config` | 写配置（指定模型时必须同时给 provider 与 model） |
 | GET | `/api/dsh-prompt-enhance/models` | 模型目录 + 当前解析结果 |
-| POST | `/api/dsh-prompt-enhance/enhance` | `{sessionId, text}` → `{text, meta}` |
+| POST | `/api/dsh-prompt-enhance/enhance` | `{sessionId, text}` → `{kind, unchanged, text, meta}`；`meta` 含 `mode`、`historyTurns`、`historyTokens`、`guard`、预算相关字段 |
 
 ## 开发与自检
 
@@ -102,10 +115,11 @@ node --check lib/index.js      # 宿主半边
 node --check lib/client.js     # 浏览器半边
 ```
 
-仓库附带的离线自检脚本在 `verify/`（假 ctx / 假 req-res / 假 React + 假 fetch），覆盖 53 项宿主行为、44 项客户端契约与预设声明校验，可不启动 DSH 直接跑。客户端用例里专门锁了「保存后回填不得把六档压回标准档」和「无改动时保存按钮禁用」两条回归；宿主用例锁了「首调关思考」「空正文 + max-tokens 加预算重试」「适配器不认 reasoningEffort 时回落」三条。
+仓库附带的离线自检脚本在 `verify/`（假 ctx / 假 req-res / 假 React + 假 fetch），覆盖 71 项宿主行为、63 项客户端契约与预设声明校验，可不启动 DSH 直接跑。宿主用例锁了自适应预算阶梯（起始余量、模型声明上限、max-tokens / reasoning-only / error 三类重试、EMPTY_REASONING）、ENHANCED/UNCHANGED、反问守门、对话历史注入与开关、非 DeepSeek 渠道 sessionId、私有占位符剥离；客户端用例锁了芯片保留替换、撤销、切会话续跑、UNCHANGED 提示、上下文开关保存、六档回填与保存按钮脏状态。
 
 ## 变更记录
 
+- **1.4.0** — 融合 [dsh-prompt-rewriter](https://github.com/huaguoxingkong/dsh-prompt-rewriter)（MIT）多项设计：自适应预算阶梯与模型容量感知；`@` 引用芯片保留的 `insertText` 替换；会话级任务表（切走继续、回来写入）；一键撤销；反问守门（本地剔除 / 严格重试 / 保留原稿）与 ENHANCED/UNCHANGED 协议；意图优先六维规则与「委托执行者声明假设」写法；可选对话上下文（预算裁剪 + JSON 数据注入 + 设置开关）；非 DeepSeek 渠道 sessionId 透传；私有占位符剥离。协议号 1 → 2。
 - **1.3.2** — 修「增强没反应、模型不返回东西」：大档位（标准/详细/深入/彻底）的输出预算被推理吃光，`finish=max-tokens` 时正文是空串。现在改写请求默认 `reasoningEffort: 'off'`（适配器不认这个键就自动退回默认），空正文 + `max-tokens` 时把预算翻倍再试一次（上限 8192），仍为空则报「模型没有输出正文」并提示换档位或换模型；单次调用超时 60 s → 90 s。
 - **1.3.1** — 修设置页回填：旧白名单只认 `light/deep`，`精简/详细/彻底` 一保存就被退成 `标准`（300 → 600 字）。现在按六档 id 校验。顺手补两处反馈缺失：无改动时「保存」显示「已保存」且禁用，自定义字数为空时「清除」禁用。
 - **1.3.0** — 字数改成区间（上限 + 75% 下限）：不足自动补写、超出自动压短；六档 150–3000；自定义字数不限上下限；额外要求给六套官方预设；`【待填】` 降级为条件式/省略。
